@@ -297,7 +297,7 @@ static inline int dmp_decode(dmp_state_t *p, const uint8_t *i, int n, uint8_t *f
 
 /* ---- batches (0xC7): every frame queued for one answer, coded together ----
  * [count-1:3] then per frame [type:2] and its walk: 0 'p' IMU (doorman_codec.h, full history), 1 'q' LH1
- * records (doorman_codec.h), 2 's' LH2 (above), 3 raw [length-1:6][bytes]; with check, a CRC-8 over the
+ * records (doorman_codec.h), 2 's' LH2 (above), 3 raw [length-1:7][bytes]; with check, a CRC-8 over the
  * original frames, in order. One tag, length and CRC for the lot: frames queued between two polls cost no
  * more delay than before, and each frame's own overhead (~3 of an IMU sample's ~9 bytes) is gone. A raw
  * frame is observed by both coders on both ends, so their state follows every frame either way. */

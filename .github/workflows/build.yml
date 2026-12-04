@@ -249,6 +249,5 @@ jobs:
       - name: Doorman install image headroom
         run: |
           arm-none-eabi-size $(ls doorman/dongle-fw/build/doorman_dongle_*.elf | grep -v '_[ab]\.elf$')
-      # The dongle's link.c built on the host: adaptive hopping on all 16 against master's rule, and homes (cmd 0x36).
-      - name: Doorman hopping host test
+      - name: Doorman hopping and status LED tests
         run: make -C doorman/test check

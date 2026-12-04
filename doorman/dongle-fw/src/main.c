@@ -114,8 +114,10 @@ static void led_set(uint8_t r, uint8_t g, uint8_t b)
   NRF_PWM0->TASKS_SEQSTART[0] = 1;
 }
 #endif
+#if BOARD_HAS_STATUS_LED
 /* A triangle 0-255-0 over period ms: the slow pulse. */
 static uint8_t pulse(uint32_t now, uint32_t period) { const uint32_t t = now % period, h = period / 2; return (uint8_t)((t < h ? t : period - t) * 255u / h); }
+#endif
 
 /* ---------- crash record (survives soft resets; outside the linker's RAM region) ---------- */
 typedef struct {
@@ -180,6 +182,7 @@ static uint8_t safe_mode;
 __attribute__((used)) void systick_c(uint32_t *frame)   /* used: called from SysTick_Handler's asm */
 {
     ms_ticks++;
+    link_tick_ms();
     if (ms_ticks - hb_ms > HANG_MS) { hb_ms = ms_ticks; crash_entry(frame, 6); }
 }
 __attribute__((naked)) void SysTick_Handler(void)
@@ -463,6 +466,14 @@ int main(void) {
         remote_run();
         if (remote_reset_ms && (int32_t)(ms_ticks - remote_reset_ms) >= 0) NVIC_SystemReset();   /* the stub boots the new bank */
         if (pending_action && !pending_reply) { uint8_t a = pending_action; pending_action = 0; do_action(a, reply[3]); }
+#if BOARD_HAS_STATUS_LED
+#if HAVE_RGB
+        LED_OFF();                                              /* the RGB indicator carries the status */
+#endif
+        if (!link_led_awake()) {
+            led_set(0, 0, 0);
+            continue;
+        }
         /* Repeater: relaying = solid (green); attached, nothing to relay = slow pulse (orange), or 1 s on and
            1 s off on a plain LED; weak signal to its main = fast flash (orange); looking for a main = a short
            blink twice a second (blue). A main keeps its blink, once a second. */
@@ -473,11 +484,9 @@ int main(void) {
         else if (sat == 2) { period = 1000; on = 1000; }
         else if (sat == 3) { period = 150; on = 75; }
         else { period = tud_mounted() ? 1000 : 200; on = period / 10; }
-        const int lit = ms_ticks % period < on; (void)lit;   /* (no LED on some boards) */
-#if BOARD_HAS_LED || BOARD_HAS_WS2812_SPI
+        const int lit = ms_ticks % period < on;
         const uint8_t pl = pulse(ms_ticks, 2000);
 #if HAVE_RGB
-        LED_OFF();                                              /* (its plain green LED: the RGB one shows it all) */
         if (sat == 2) led_set(0, 255, 0);
         else if (sat == 1) led_set(pl, (uint8_t)(pl * 2 / 5), 0);
         else if (sat == 3) led_set(lit ? 255 : 0, lit ? 100 : 0, 0);

@@ -31,14 +31,6 @@ static NRF_TIMER_Type *test_timer3(void)
 #define NRF_TIMER3 test_timer3()
 #include "../dongle-fw/src/link.c"
 
-volatile uint32_t ms_ticks;
-NRF_RADIO_Type stub_radio;
-NRF_TIMER_Type stub_timer1, stub_timer2, stub_timer3;
-NRF_PPI_Type stub_ppi;
-NRF_CLOCK_Type stub_clock;
-NRF_FICR_Type stub_ficr;
-NRF_NVMC_Type stub_nvmc;
-
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (fails <= 20) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } } while (0)
 
@@ -365,7 +357,7 @@ static int cmd_repeater_mode(uint8_t v, uint8_t *enabled)
 static void test_repeater_mode(void)
 {
   memset(&pairs.r, 0, sizeof pairs.r); pairs.r.rmagic = ROLE_MAGIC;
-  pairing_until_ms = 0; own_dev_ms = 0; auto_listen_ms = 0; auto_rep = 0; pairs_dirty = 0;
+  pairing_left_ms = 0; own_dev_ms = 0; auto_listen_ms = 0; auto_rep = 0; pairs_dirty = 0;
   uint8_t en = 9;
   CHECK(cmd_repeater_mode(0xFF, &en) == 0 && en == 1, "repeater mode on by default: %u", en);
   CHECK(cmd_repeater_mode(2, 0) == 2, "0x31 value 2 refused");

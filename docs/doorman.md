@@ -113,6 +113,10 @@ Pairing a device that is also plugged in by USB is fine: openhouse uses the cabl
 
 `doorman-dongle-manager` is in the package's `apps` folder, and the installer opens it from **Tools > Dongle Manager**. It works with or without the driver running.
 
+Starting with dongle firmware 0x0038, the status light shows the dongle's usual pattern for five seconds after power-up. Each IMU sample or Lighthouse report from any tracker wakes the light for 60 seconds, including on a repeater powered from a USB charger. Battery reports and status checks leave the timer alone. The dongle keeps listening and forwarding with the light off.
+
+Opening pairing on a main dongle also shows its usual pattern. When pairing succeeds, is cancelled or times out, the light returns to its normal idle timer.
+
 <img src="../images/dongle-manager.png" alt="The dongle manager" width="720">
 
 - **Overview**: how many devices are connected, which slots are paired, the data rate and the radio loss, with a row per slot

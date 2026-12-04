@@ -2,7 +2,7 @@
 # arm-none-eabi-gcc and Python's unicorn. run.sh runs everything on a capture.
 #   make            host tools: codec_roundtrip, cycle_sim, emu/batch_ref
 #   make emu        the radio's batch path for the Cortex-M4 (build/radio_batch.elf / .bin)
-#   make check      hop_test: the dongle's link.c hopping on the host (CI runs it)
+#   make check      dongle hopping and status LED tests on the host (CI runs both)
 B = build
 COMMON = ../common
 CC ?= cc
@@ -14,16 +14,17 @@ HDRS = $(COMMON)/doorman_codec.h $(COMMON)/doorman_lh2p.h $(COMMON)/doorman_link
 comma := ,
 all: $(B)/codec_roundtrip $(B)/cycle_sim $(B)/batch_ref $(B)/lh2gen_check
 emu: $(B)/radio_batch.bin $(B)/gen_emu.bin $(B)/gen_ref
-check: $(B)/hop_test
+check: $(B)/hop_test $(B)/led_test
 	$(B)/hop_test
+	$(B)/led_test
 
 # link.c itself, against a stand-in for the nRF registers (stub/nrf.h), built as the Pro Micro board
 $(B)/board_nosd.h: ../boards/nosd.json ../tools/boards.py
 	@mkdir -p $(B)
 	python3 ../tools/boards.py header nosd $@
-$(B)/hop_test: hop_test.c stub/nrf.h ../dongle-fw/src/link.c ../dongle-fw/src/dongle.h ../dongle-fw/src/banks.h $(HDRS) $(B)/board_nosd.h
+$(B)/hop_test $(B)/led_test: $(B)/%: %.c stub/nrf.c stub/nrf.h ../dongle-fw/src/link.c ../dongle-fw/src/link.h ../dongle-fw/src/dongle.h ../dongle-fw/src/banks.h $(HDRS) $(B)/board_nosd.h
 	@mkdir -p $(B)
-	$(CC) $(HOSTFLAGS) -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Istub -include $(B)/board_nosd.h $< -o $@
+	$(CC) $(HOSTFLAGS) -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Istub -include $(B)/board_nosd.h $< stub/nrf.c -o $@
 
 $(B)/%: %.c $(HDRS)
 	@mkdir -p $(B)

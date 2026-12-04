@@ -200,7 +200,7 @@ static struct { uint16_t polls, lost; uint32_t off_until_ms; uint8_t loss_pct, s
 static uint32_t ch_eval_ms;
 
 /* pairing */
-static uint32_t pairing_until_ms;
+static volatile uint32_t pairing_left_ms;   /* the explicit pairing window, shared with the status light */
 static uint8_t pair_target = 0xFF;   /* slot the next pairing goes to (0xFF: first free) */
 /* Pairing open for a device that isn't in pairing mode itself: one with no working buttons, or whose
    main firmware never tells the radio to pair (a Vive wand's "pair" over USB). Only into a chosen slot,
@@ -292,9 +292,32 @@ static uint32_t dec_sum, dec_n, dec_max;
    end to its IMU sample decoded and queued for USB; usb, from that to the report carrying it being queued. */
 static uint16_t h_dec[8], h_usb[8];
 static void lat_hist(uint16_t *h, uint32_t us) { uint32_t b = us / 250u; h[b > 7 ? 7 : b]++; }
+#if BOARD_HAS_STATUS_LED
+#define LED_BOOT_MS 5000u
+#define LED_TRACKING_MS 60000u
+static volatile uint16_t led_remaining_ms = LED_BOOT_MS;
+
+/* The same IMU, LH1 and LH2 reports that the driver uses for lastDataT. */
+static int tracking_report(uint8_t tag, int n)
+{
+  return (tag == 'p' && n == 18) || dmc_is_lh1(&tag, n) || dmc_is_lh2(&tag, n);
+}
+#endif
+/* SysTick has higher priority than the main loop and the repeater's RADIO interrupt. Both windows
+   stop at zero, so an uptime wrap cannot reopen pairing or wake the light. */
+void link_tick_ms(void)
+{
+  if (pairing_left_ms) --pairing_left_ms;
+#if BOARD_HAS_STATUS_LED
+  if (led_remaining_ms) --led_remaining_ms;
+#endif
+}
 /* A decoded frame on its way to the host. */
 static void deliver(slot_t *s, const uint8_t *f, int gl)
 {
+#if BOARD_HAS_STATUS_LED
+  if (tracking_report(f[0], gl)) led_remaining_ms = LED_TRACKING_MS;
+#endif
   if (f[0] == 'H' && gl <= 16) { memset(s->ident, 0, 16); memcpy(s->ident, f, gl); }
   if (f[0] == 0xF0 && f[1] == 'X' && gl >= 6) {            /* its radio's version: kept for when it's off */
     const int k = (int)(s - sl);
@@ -837,7 +860,7 @@ static GRP_M uint32_t auto_listen_ms, auto_busy_ms, auto_own_ms, own_dev_ms;
 static int auto_may_listen(int n)
 {
   if (n) own_dev_ms = ms_ticks;
-  return !n && !pairs.r.role && !(pairs.r.flags & ROLE_F_NO_AUTO) && ms_ticks >= pairing_until_ms &&
+  return !n && !pairs.r.role && !(pairs.r.flags & ROLE_F_NO_AUTO) && !pairing_left_ms &&
          (ms_ticks - own_dev_ms >= AUTO_IDLE_MS || !pairs.used) &&   /* nothing paired: nothing to wait for */
          ms_ticks - auto_listen_ms >= AUTO_LISTEN_EVERY;
 }
@@ -1039,11 +1062,12 @@ static void sy_decide(int n, int sat)
   (void)n;
 }
 
+static void join_request(const uint8_t *r);
 static void join_beacon(void)
 {
   uint8_t *p = pkt_tx + 1;
   p[0] = DML_JOIN; memcpy(p + 1, &net_base, 4);
-  p[5] = ms_ticks < pairing_until_ms ||
+  p[5] = pairing_left_ms ||
          (assign_left && assign_slot == just_paired_slot && (int32_t)(just_paired_until_ms - ms_ticks) > 0) ? 1 : 0;
   if (assign_left) {
     memcpy(p + 6, assign_id, 8); p[14] = assign_slot; assign_left--;
@@ -1106,18 +1130,22 @@ static void join_beacon(void)
       }
     return;
   }
-  if (n < DML_JREQ_LEN || r[0] != DML_JREQ) return;
+  if (n >= DML_JREQ_LEN && r[0] == DML_JREQ) join_request(r);
+}
+
+static void join_request(const uint8_t *r)
+{
   joins_heard++;
   const uint8_t *id = r + 1;
   int pairing = r[9] & DML_JF_PAIR;                         /* the device is in pairing mode */
   int slot = -1;
   for (int i = 0; i < DML_SLOTS; i++) if ((pairs.used >> i) & 1 && memcmp(pairs.id[i], id, 8) == 0) slot = i;
-  if (!pairing && pair_any && slot < 0 && pair_target < DML_SLOTS && ms_ticks < pairing_until_ms) {
+  if (!pairing && pair_any && slot < 0 && pair_target < DML_SLOTS && pairing_left_ms) {
     pairing = 1; pair_any = 0;
   }
   /* Like stock, a new pairing takes both sides: pairing open here, and the device in pairing mode
      (its pairing buttons, or a host's pair command). Known devices just reconnect. */
-  if (pairing && ms_ticks < pairing_until_ms) {
+  if (pairing && pairing_left_ms) {
     /* paired here: a new device, one already paired here (re-paired), or one moving to the chosen slot */
     int to = slot;
     if (pair_target < DML_SLOTS) to = pair_target;          /* the chosen slot: replaces what was there */
@@ -1131,7 +1159,7 @@ static void join_beacon(void)
       pairs.radio[slot] = 0;                                    /* nor its radio */
       pairs_save();
     }
-    pairing_until_ms = 0;
+    pairing_left_ms = 0;
     just_paired_slot = (uint8_t)slot; just_paired_until_ms = ms_ticks + 35000u;
   } else if (pairing && !(slot >= 0 && slot == just_paired_slot && (int32_t)(just_paired_until_ms - ms_ticks) > 0)) {
     /* in pairing mode but not pairing here: it only joins a beacon with pairing open, so assigning it
@@ -1837,8 +1865,89 @@ static uint32_t sv_choose(uint32_t skip)
   }
   return best < 0 ? 0 : sv_mains[best].base;
 }
+#if BOARD_HAS_STATUS_LED
+/* A repeater has no tracker codec history. Each batch item starts with a two-bit type. For a raw
+   item the seven-bit length and the first byte follow. Those 17 bits always fit in three bytes,
+   even across a byte boundary. Read the header in one window and skip the payload in constant time. */
+static int batch_tracks(const dmb_r_t *batch)
+{
+  const unsigned end = (unsigned)batch->r.len * 8;
+  unsigned pos = (unsigned)batch->r.pos;
+  for (int left = batch->left; left && pos + 2 < end; left--) {
+    const uint8_t *p = batch->r.b + pos / 8;
+    const unsigned bytes = (unsigned)batch->r.len - pos / 8;
+    uint32_t bits = (uint32_t)p[0] << 16;
+    if (bytes > 1) bits |= (uint32_t)p[1] << 8;
+    if (bytes > 2) bits |= p[2];
+    const uint32_t header = bits >> (7 - (pos & 7));
+    if (((header >> 15) & 3) != 3) return 1;                 /* coded IMU, LH1 or LH2 */
+    const int size = (int)((header >> 8) & 127) + 1;
+    pos += 9 + 8 * size;
+    if (size > DMB_MAXF || pos > end) return 0;
+    if (tracking_report((uint8_t)header, size)) return 1;
+  }
+  return 0;
+}
+
+static int air_frame_tracks(const uint8_t *f, int n)
+{
+  if (tracking_report(f[0], n)) return 1;
+  if (f[0] >= DMC_IMU && f[0] <= DMC_LH2) return n > 1;
+  dmb_r_t batch;
+  return dmb_open(&batch, f, n) && batch_tracks(&batch);
+}
+
+static int payload_tracks(const uint8_t *p, int n)
+{
+  while (n > 0) {
+    const int len = *p++;
+    if (!len || len >= n) return 0;
+    if (air_frame_tracks(p, len)) return 1;
+    p += len;
+    n -= 1 + len;
+  }
+  return 0;
+}
+
+/* The foreground normally inspects the packet between radio interrupts. The producer leaves the
+   mailbox untouched while it is being read. If the foreground is busy, inspect the new packet
+   after rearming the radio so a lone tracking sample behind a battery report is still observed. */
+static uint8_t led_payload[DML_MAXLEN - DML_RESP_HDR], led_payload_len;
+static uint32_t led_payload_ms;
+static void led_receive(const uint8_t *p, uint8_t len)
+{
+  if (__atomic_load_n(&led_payload_len, __ATOMIC_ACQUIRE)) {
+    if (payload_tracks(p, len)) led_remaining_ms = LED_TRACKING_MS;
+  } else {
+    memcpy(led_payload, p, len);
+    led_payload_ms = ms_ticks;
+    __atomic_store_n(&led_payload_len, len, __ATOMIC_RELEASE);
+  }
+}
+
+int link_led_awake(void)                                     /* called only from the main loop */
+{
+  const uint8_t len = __atomic_load_n(&led_payload_len, __ATOMIC_ACQUIRE);
+  if (len) {
+    if (payload_tracks(led_payload, len)) {
+      /* The packet can precede a newer interrupt's sample. Extend from its arrival time without
+         shortening the newer window. Only the compare and store need exclusion. */
+      __disable_irq();
+      const uint32_t age = ms_ticks - led_payload_ms;
+      if (age < LED_TRACKING_MS && led_remaining_ms < LED_TRACKING_MS - age)
+        led_remaining_ms = (uint16_t)(LED_TRACKING_MS - age);
+      __enable_irq();
+    }
+    __atomic_store_n(&led_payload_len, 0, __ATOMIC_RELEASE);
+  }
+  return led_remaining_ms != 0 || pairing_left_ms != 0;
+}
+#endif
 void RADIO_IRQHandler(void)                                 /* repeaters only: a main never sets INTEN */
 {
+#if BOARD_HAS_STATUS_LED
+  const uint8_t *led_packet = NULL;
+#endif
   sv_isr_ms = ms_ticks;
   if (NRF_RADIO->EVENTS_READY) {
     NRF_RADIO->EVENTS_READY = 0;
@@ -1885,6 +1994,9 @@ void RADIO_IRQHandler(void)                                 /* repeaters only: a
         e[0].valid = 1; e[0].rssi = rssi; e[0].cyc = sv_cyc; e[0].ms = ms_ticks; memcpy(e[0].b, b, (size_t)n + 1);
         sv_heard[p[1]]++; sv_rssi(&sv_rssi16[p[1]], rssi); sv_heard_ms = ms_ticks;
         sv_seen(ta);
+#if BOARD_HAS_STATUS_LED
+        if (led_remaining_ms != LED_TRACKING_MS && n > DML_RESP_HDR && b[0] == n) led_packet = e[0].b;
+#endif
       } else if (p[0] == DML_POLL && n >= DML_POLL_HDR && p[1] < DML_SLOTS) sv_poll_heard(p[1], p[3], (uint16_t)(p[4] | p[5] << 8), p[6], rssi, ta);
       if (act == 0) sv_retune();
       else if (act < 0) { NRF_RADIO->PACKETPTR = (uint32_t)b; sr_cur ^= 1; }   /* for the packet after the next one */
@@ -1900,6 +2012,10 @@ void RADIO_IRQHandler(void)                                 /* repeaters only: a
     }
   }
   (void)NRF_RADIO->EVENTS_DISABLED;
+#if BOARD_HAS_STATUS_LED
+  /* Finish rearming the radio first. The kept copy is stable while DMA fills the next receive buffer. */
+  if (led_packet) led_receive(led_packet + 1 + DML_RESP_HDR, (uint8_t)(led_packet[0] - DML_RESP_HDR));
+#endif
 }
 static void sv_begin(void)   /* (re)start the repeater: look for the main's JOIN beacon */
 {
@@ -2069,7 +2185,7 @@ void link_poll(void)
   /* role changed (0x3F): restart in it */
   if (pairs.r.role || (pairs.r.flags & ROLE_F_NO_AUTO)) auto_rep = 0;
   if (auto_rep) {
-    if (ms_ticks < pairing_until_ms || ms_ticks - auto_busy_ms > AUTO_ALONE_MS) auto_rep = 0;
+    if (pairing_left_ms || ms_ticks - auto_busy_ms > AUTO_ALONE_MS) auto_rep = 0;
     else if (pairs.used && sp_phase == SP_RX && ms_ticks - auto_own_ms >= AUTO_OWN_JOIN_MS) {
       auto_own_ms = ms_ticks;
       if (own_join()) { auto_rep = 0; own_dev_ms = ms_ticks; }
@@ -2460,7 +2576,10 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
       const int okb = (mb & 0x80808080u) == 0 && (mb & 0x01010101u) == 0x01010101u && mb != net_base;
       if (in[2] > 1 || (in[2] == 1 && mb && (in[3] >= DML_SAT_MAX || !okb))) { *st = 2; return 1; }   /* base 0: picks a main itself */
       const int same = pairs.r.role == in[2] && (in[2] == 0 || (pairs.r.sat_id == in[3] && pairs.r.main_base == mb));
-      if (in[2] == 1) { pairs.r.sat_id = in[3]; pairs.r.main_base = mb; pairs.r.sat_mask = 0; sat_on = 0; }
+      if (in[2] == 1) {
+        pairing_left_ms = 0;                                /* a configured repeater cannot pair devices */
+        pairs.r.sat_id = in[3]; pairs.r.main_base = mb; pairs.r.sat_mask = 0; sat_on = 0;
+      }
       if (!same) { pairs.r.role = in[2]; pairs_save(); sv_started = 0; }   /* (another main, or auto: start over) */      /* link_poll switches to it */
     }
     d[0] = pairs.r.role; d[1] = pairs.r.sat_id; put32(d + 2, pairs.r.main_base); put32(d + 6, net_base);
@@ -2548,7 +2667,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
     return 1;
   case 0x24:                                                /* pair SECS [SLOT+1] [ANY] (0/absent: first free slot) */
     if (pairs.r.role) { *st = 2; return 1; }                  /* a repeater never opens a network */
-    pairing_until_ms = in[2] ? ms_ticks + 1000u * in[2] : 0;
+    pairing_left_ms = 1000u * in[2];
     pair_target = in[3] >= 1 && in[3] <= DML_SLOTS ? (uint8_t)(in[3] - 1) : 0xFF;
     pair_any = in[4] == 1 && pair_target < DML_SLOTS;       /* [4] 1: any unknown device, not only pairing ones */
     d[0] = in[2]; d[1] = pair_target; d[2] = pair_any; return 1;
@@ -2559,7 +2678,7 @@ int link_cmd(const uint8_t *in, uint8_t *d, uint8_t *st)    /* 0x20..0x3F, 0x43,
       e[0] = (pairs.used >> k) & 1; e[1] = sl[k].active;
       memcpy(e + 2, pairs.id[k], 8);
     }
-    d[60] = ms_ticks < pairing_until_ms ? (uint8_t)(1 | (pair_target < DML_SLOTS ? (pair_target + 1) << 1 : 0)) : 0;
+    d[60] = pairing_left_ms ? (uint8_t)(1 | (pair_target < DML_SLOTS ? (pair_target + 1) << 1 : 0)) : 0;
     return 1;
   }
   case 0x26:                                                /* forget slot (0xFF = all) */

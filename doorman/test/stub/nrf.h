@@ -1,4 +1,4 @@
-/* Host stand-in for the nRF52840 registers doorman/dongle-fw/src/link.c touches, so hop_test.c can build the
+/* Host stand-in for the nRF52840 registers doorman/dongle-fw/src/link.c touches, so the link tests can build the
  * real link.c on a PC. Plain memory: nothing here behaves like the radio. Only for tests that call link.c's
  * own functions directly (never link_init / link_poll, which wait on the radio and the timer). */
 #pragma once
